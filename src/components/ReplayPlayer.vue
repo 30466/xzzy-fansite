@@ -5,11 +5,12 @@
 </template>
 
 <script setup>
-import { ref, shallowRef, markRaw, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, shallowRef, markRaw, onMounted, onBeforeUnmount } from 'vue'
 import ArtPlayer from 'artplayer'
 import Hls from 'hls.js'
-import { ElMessageBox } from 'element-plus'
 import danmukuPlugin from 'artplayer-plugin-danmuku'
+import { proxyCDN } from '@/api/pocket48'
+import { isHttp478, reportReplayError } from '@/utils/replayError'
 import { parseLRC } from '@/utils/danmaku'
 
 const props = defineProps({
@@ -24,36 +25,36 @@ const playerDuration = ref('')
 
 const containerRef = ref(null)
 const art = shallowRef(null)
-const danmakuData = ref([])
+const danmakuData = shallowRef([])
+const currentTime = ref(0)
 let playerReady = false
 let danmukuPluginInstance = null
-const HTTP_478_LIMIT = 5
-let consecutiveHttp478 = 0
+let disposed = false
 let playbackStoppedBy478 = false
 
-function getHttpStatus(data) {
-  const candidates = [
-    data?.response?.code,
-    data?.response?.status,
-    data?.networkDetails?.status,
-    data?.networkDetails?.response?.status,
-  ]
-  const directStatus = candidates.map(Number).find(Number.isFinite)
-  if (directStatus) return directStatus
-  const message = [data?.details, data?.reason, data?.error?.message].filter(Boolean).join(' ')
-  return /(?:HTTP\s*)?478\b/i.test(message) ? 478 : 0
+function stopForHttp478(error, video, hls) {
+  if (disposed || playbackStoppedBy478) return
+  playbackStoppedBy478 = true
+  hls?.stopLoad()
+  video.pause()
+  if (art.value?.fullscreenWeb) art.value.fullscreenWeb = false
+  if (art.value?.fullscreen) art.value.fullscreen = false
+  reportReplayError(error)
 }
 
-function stopForHttp478(hls, video) {
-  if (playbackStoppedBy478) return
-  playbackStoppedBy478 = true
-  hls.stopLoad()
-  video.pause()
-  ElMessageBox.alert(
-    '口袋48源文件损坏或被物理删除，非网络或本网站问题（<strong>HTTP 478</strong>）。',
-    '录播无法播放',
-    { type: 'error', confirmButtonText: '知道了', dangerouslyUseHTMLString: true }
-  ).catch(() => {})
+// A missing CORS header can hide the CDN status. Check only the failed segment.
+async function checkSegmentStatus(url) {
+  try {
+    const response = await fetch(proxyCDN(url), {
+      headers: { Range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(4000)
+    })
+    response.body?.cancel()
+    return response.status
+  } catch (error) {
+    console.warn('[HLS] 无法确认分片状态', error.message)
+    return 0
+  }
 }
 
 async function fetchDanmaku() {
@@ -64,9 +65,7 @@ async function fetchDanmaku() {
   }
   try {
     const text = await fetchWithRetry(props.danmakuUrl)
-    console.log('[Danmaku] raw first 3 lines:', text.split('\n').slice(0, 3))
     danmakuData.value = parseLRC(text)
-    console.log('[Danmaku] parsed', danmakuData.value.length, 'items, first:', danmakuData.value[0])
     if (danmakuData.value.length === 0) {
       emit('danmaku-error', '弹幕数据为空或解析失败')
     }
@@ -78,7 +77,8 @@ async function fetchDanmaku() {
 
 function showOverlayDanmaku() {
   if (!playerReady || !danmukuPluginInstance || danmakuData.value.length === 0) return
-  danmukuPluginInstance.load(danmakuData.value)
+  // The overlay plugin mutates timestamps, including messages at 00:00.
+  danmukuPluginInstance.load(danmakuData.value.map(dm => ({ ...dm })))
   danmukuPluginInstance.show()
 }
 
@@ -93,14 +93,14 @@ async function fetchWithRetry(url, retries = 3) {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
       return await resp.text()
     } catch (e) {
-      if (i === retries - 1) throw e
+      if (disposed || isHttp478(e) || i === retries - 1) throw e
       console.warn(`[HLS] M3U8 第${i + 1}次失败，${retries - i - 1}秒后重试...`)
       await new Promise(r => setTimeout(r, (i + 1) * 1000))
     }
   }
 }
 
-defineExpose({ danmakuData, art, playerDuration, showOverlayDanmaku, hideOverlayDanmaku })
+defineExpose({ danmakuData, currentTime, art, playerDuration, showOverlayDanmaku, hideOverlayDanmaku })
 
 onMounted(async () => {
   if (!containerRef.value) return
@@ -112,8 +112,12 @@ onMounted(async () => {
     poster: props.coverUrl || '',
     customType: {
       m3u8: function (video, url, artInstance) {
+        const updateTime = () => { currentTime.value = video.currentTime }
+        video.addEventListener('timeupdate', updateTime)
+        artInstance.on('destroy', () => video.removeEventListener('timeupdate', updateTime))
         if (Hls.isSupported()) {
           fetchWithRetry(url).then(text => {
+            if (disposed) return
             const cdnOrigin = new URL(props.rawM3u8Url || 'https://idol-vod.48.cn').origin
             const cdnPath = new URL(props.rawM3u8Url || 'https://idol-vod.48.cn/').pathname
             const baseDir = cdnPath.substring(0, cdnPath.lastIndexOf('/') + 1)
@@ -141,20 +145,20 @@ onMounted(async () => {
               fragLoadingMaxRetry: 0,
               fragLoadingRetryDelay: 500
             })
-            hls.on(Hls.Events.FRAG_LOADED, () => {
-              consecutiveHttp478 = 0
-            })
-            hls.on(Hls.Events.ERROR, (event, data) => {
-              if (playbackStoppedBy478) return
-              if (getHttpStatus(data) === 478) {
-                consecutiveHttp478 += 1
-                console.warn(`[HLS] 连续收到 HTTP 478（${consecutiveHttp478}/${HTTP_478_LIMIT}）`)
-                if (consecutiveHttp478 >= HTTP_478_LIMIT) {
-                  stopForHttp478(hls, video)
+            hls.on(Hls.Events.ERROR, async (event, data) => {
+              if (disposed || playbackStoppedBy478) return
+              if (isHttp478(data)) {
+                stopForHttp478(data, video, hls)
+                return
+              }
+              if (data.fatal && data.frag?.url?.startsWith('https://idol-vod.48.cn/') &&
+                  data.type === Hls.ErrorTypes.NETWORK_ERROR && !data.response?.code && !data.networkDetails?.status) {
+                const status = await checkSegmentStatus(data.frag.url)
+                if (disposed || playbackStoppedBy478) return
+                if (status === 478) {
+                  stopForHttp478({ status }, video, hls)
                   return
                 }
-              } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                consecutiveHttp478 = 0
               }
               if (data.fatal) {
                 if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -176,8 +180,22 @@ onMounted(async () => {
             hls.attachMedia(video)
             artInstance.hls = hls
             artInstance.on('destroy', () => { hls.destroy(); URL.revokeObjectURL(blobUrl) })
-          }).catch(e => console.error('[HLS] failed:', e))
+          }).catch(error => {
+            if (disposed) return
+            if (isHttp478(error)) stopForHttp478(error, video)
+            else reportReplayError(error, '播放清单加载失败')
+          })
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          // Native HLS does not expose HTTP status through MediaError.
+          video.addEventListener('error', async () => {
+            if (disposed || playbackStoppedBy478) return
+            try {
+              await fetchWithRetry(url, 1)
+            } catch (error) {
+              if (isHttp478(error)) stopForHttp478(error, video)
+              else if (!disposed) reportReplayError(error, '播放清单加载失败')
+            }
+          }, { once: true })
           video.src = url
         }
       }
@@ -238,6 +256,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (art.value) {
     art.value.destroy()
     art.value = null

@@ -209,9 +209,9 @@ body {
 }
 
 /* ── Player mode ── */
+.is-player-mode .election-business-wrapper { display: none; }
 @media (max-width: 768px) {
   .is-player-mode .nav-bar { display: none; }
-  .is-player-mode .election-business-wrapper { display: none; }
   .is-player-mode .main-container { margin-top: 10px; }
 }
 
